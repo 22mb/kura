@@ -1,5 +1,8 @@
 use std::io::{self, Write};
+use std::num::NonZero;
+use std::panic;
 use std::path::Path;
+use std::thread;
 
 use crate::git;
 use crate::scan::{self, Repo};
@@ -27,15 +30,15 @@ struct Worktree {
 
 pub fn run(root: &Path) -> Result<Outcome, String> {
     let mut failed = false;
-    let repos = scan::scan(root);
+    // A linked worktree has a `.git` file and would report its main
+    // repository's branches and worktrees a second time.
+    let repos: Vec<Repo> = scan::scan(root)
+        .into_iter()
+        .filter(|r| r.abs_path.join(".git").is_dir())
+        .collect();
     let mut finished = Vec::new();
-    for repo in &repos {
-        // A linked worktree has a `.git` file and would report its main
-        // repository's branches and worktrees a second time.
-        if !repo.abs_path.join(".git").is_dir() {
-            continue;
-        }
-        match find_finished(repo) {
+    for (repo, result) in repos.iter().zip(parallel_map(&repos, find_finished)) {
+        match result {
             Ok(found) => finished.extend(found),
             Err(e) => {
                 eprintln!("kura: {}: {e}", repo.rel_path);
@@ -69,23 +72,37 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
 /// pushed anywhere.
 fn find_finished(repo: &Repo) -> Result<Vec<Finished<'_>>, String> {
     let dir = &repo.abs_path;
-    let worktrees = worktrees(dir)?;
-    let mut found = Vec::new();
     let refs = git::run(
         dir,
         &[
             "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(upstream:track)",
+            "--format=%(refname)%00%(objectname)%00%(upstream:track)%00%(worktreepath)",
             "refs/heads",
         ],
     )?;
-    for line in refs.lines() {
-        let mut fields = line.split('\0');
-        let (Some(refname), Some(tip), Some("[gone]")) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
+    let gone: Vec<(&str, &str, &str)> = refs
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\0');
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(refname), Some(tip), Some("[gone]"), Some(worktree)) => {
+                    Some((refname, tip, worktree))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    // Listing worktrees costs an extra git process per repository and is only
+    // needed to check main, locked, or prunable state when a gone branch is
+    // checked out.
+    let worktrees = if gone.iter().any(|(_, _, worktree)| !worktree.is_empty()) {
+        worktrees(dir)?
+    } else {
+        Vec::new()
+    };
+
+    let mut found = Vec::new();
+    for (refname, tip, _) in gone {
         if commits_on_no_remote(dir, tip)? > 0 {
             continue;
         }
@@ -114,6 +131,24 @@ fn find_finished(repo: &Repo) -> Result<Vec<Finished<'_>>, String> {
         }
     }
     Ok(found)
+}
+
+/// Spawning `git` sequentially for every repository makes a sweep over a
+/// large root take seconds.
+fn parallel_map<'a, T: Sync, R: Send>(items: &'a [T], f: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let chunk = items.len().div_ceil(threads).max(1);
+    let f = &f;
+    thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| panic::resume_unwind(e)))
+            .collect()
+    })
 }
 
 fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
