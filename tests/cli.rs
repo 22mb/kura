@@ -3,7 +3,7 @@
 //! rendering requires a real TTY, so it cannot be exercised over piped stdio.
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -12,6 +12,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_kura");
 /// The host user's `HOME` and global/system git config would otherwise leak
 /// into test outcomes.
 fn run(home: &Path, kura_root: Option<&Path>, args: &[&str]) -> Output {
+    kura(home, kura_root, args)
+        .output()
+        .expect("failed to run binary")
+}
+
+fn kura(home: &Path, kura_root: Option<&Path>, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .env("HOME", home)
@@ -21,7 +27,7 @@ fn run(home: &Path, kura_root: Option<&Path>, args: &[&str]) -> Output {
     if let Some(root) = kura_root {
         cmd.env("KURA_ROOT", root);
     }
-    cmd.output().expect("failed to run binary")
+    cmd
 }
 
 fn stdout(out: &Output) -> String {
@@ -181,7 +187,7 @@ fn list_unknown_flag_is_error() {
 #[test]
 fn subcommand_help_prints_usage() {
     let tmp = tempfile::tempdir().unwrap();
-    for sub in ["list", "get", "create", "rm", "root"] {
+    for sub in ["list", "get", "create", "rm", "prune", "root"] {
         for flag in ["-h", "--help"] {
             let out = run(tmp.path(), Some(tmp.path()), &[sub, flag]);
             assert_eq!(out.status.code(), Some(0), "{sub} {flag}");
@@ -924,4 +930,266 @@ fn rm_takes_exactly_one_spec() {
         let out = run(tmp.path(), Some(tmp.path()), args);
         assert_eq!(out.status.code(), Some(2), "args: {args:?}");
     }
+}
+
+fn prune(home: &Path, root: &Path, answer: &str) -> Output {
+    let mut child = kura(home, Some(root), &["prune"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answer.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn has_branch(repo: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `prune` skips a `[gone]` branch unless its commits live on some remote, so
+/// simulating a merge pushes to `origin/main` before deleting the branch and
+/// pruning.
+fn merge_and_delete_upstream(repo: &Path, branch: &str) {
+    git(
+        repo,
+        &["push", "--quiet", "origin", &format!("{branch}:main")],
+    );
+    git(repo, &["push", "--quiet", "origin", "--delete", branch]);
+    git(repo, &["fetch", "--quiet", "--prune"]);
+}
+
+fn finished_branch(repo: &Path, branch: &str) {
+    git(
+        repo,
+        &[
+            "switch",
+            "--quiet",
+            "--no-track",
+            "-c",
+            branch,
+            "origin/main",
+        ],
+    );
+    commit(repo, branch);
+    git(repo, &["push", "--quiet", "-u", "origin", branch]);
+    git(repo, &["switch", "--quiet", "main"]);
+    merge_and_delete_upstream(repo, branch);
+}
+
+fn finished_worktree(repo: &Path, branch: &str) -> PathBuf {
+    let wt = repo.join(".worktrees").join(branch);
+    let wt_str = wt.to_str().unwrap();
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-track",
+            "-b",
+            branch,
+            wt_str,
+            "origin/main",
+        ],
+    );
+    commit(&wt, branch);
+    git(&wt, &["push", "--quiet", "-u", "origin", branch]);
+    merge_and_delete_upstream(repo, branch);
+    wt
+}
+
+#[test]
+fn prune_removes_finished_worktrees_and_branches_after_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = finished_worktree(&repo, "done-wt");
+    finished_branch(&repo, "done-branch");
+
+    let out = prune(tmp.path(), &root, "y\n");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(listed.contains("github.com/a/b"), "{listed}");
+    assert!(listed.contains(".worktrees/done-wt"), "{listed}");
+    assert!(listed.contains("done-branch"), "{listed}");
+    assert!(!wt.exists());
+    assert!(!has_branch(&repo, "done-wt"));
+    assert!(!has_branch(&repo, "done-branch"));
+    assert!(has_branch(&repo, "main"));
+}
+
+#[test]
+fn prune_keeps_everything_unless_the_answer_is_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = finished_worktree(&repo, "done-wt");
+    finished_branch(&repo, "done-branch");
+
+    for answer in ["", "n\n", "\n", "yy\n"] {
+        let out = prune(tmp.path(), &root, answer);
+        assert_eq!(out.status.code(), Some(1), "answer: {answer:?}");
+        assert!(wt.is_dir(), "answer: {answer:?}");
+        assert!(has_branch(&repo, "done-wt"), "answer: {answer:?}");
+        assert!(has_branch(&repo, "done-branch"), "answer: {answer:?}");
+    }
+}
+
+#[test]
+fn prune_with_nothing_finished_prints_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    pushed_clone(tmp.path(), &root, "github.com/a/b");
+
+    let out = prune(tmp.path(), &root, "");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+}
+
+fn assert_nothing_to_prune(tmp: &Path, root: &Path) {
+    let out = prune(tmp, root, "y\n");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn prune_keeps_a_branch_with_a_live_or_no_upstream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    git(&repo, &["switch", "--quiet", "-c", "live"]);
+    commit(&repo, "live");
+    git(&repo, &["push", "--quiet", "-u", "origin", "live"]);
+    git(&repo, &["switch", "--quiet", "main"]);
+    git(&repo, &["branch", "local"]);
+
+    assert_nothing_to_prune(tmp.path(), &root);
+    assert!(has_branch(&repo, "live"));
+    assert!(has_branch(&repo, "local"));
+}
+
+#[test]
+fn prune_keeps_a_gone_branch_with_a_commit_on_no_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    finished_branch(&repo, "later");
+    git(&repo, &["switch", "--quiet", "later"]);
+    commit(&repo, "extra");
+    git(&repo, &["switch", "--quiet", "main"]);
+
+    assert_nothing_to_prune(tmp.path(), &root);
+    assert!(has_branch(&repo, "later"));
+}
+
+#[test]
+fn prune_keeps_a_gone_branch_checked_out_in_the_main_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    finished_branch(&repo, "current");
+    git(&repo, &["switch", "--quiet", "current"]);
+
+    assert_nothing_to_prune(tmp.path(), &root);
+    assert!(has_branch(&repo, "current"));
+}
+
+#[test]
+fn prune_keeps_a_dirty_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = finished_worktree(&repo, "dirty");
+    fs::write(wt.join("new"), "").unwrap();
+
+    assert_nothing_to_prune(tmp.path(), &root);
+    assert!(wt.join("new").exists());
+}
+
+#[test]
+fn prune_keeps_a_locked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = finished_worktree(&repo, "locked");
+    git(&repo, &["worktree", "lock", wt.to_str().unwrap()]);
+
+    assert_nothing_to_prune(tmp.path(), &root);
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn prune_removes_a_worktree_holding_only_ignored_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    fs::write(repo.join(".gitignore"), "target/\n.worktrees/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "--quiet", "-m", "ignore"]);
+    git(&repo, &["push", "--quiet", "origin", "HEAD"]);
+    git(&repo, &["fetch", "--quiet"]);
+    let wt = finished_worktree(&repo, "built");
+    fs::create_dir(wt.join("target")).unwrap();
+    fs::write(wt.join("target/out"), "").unwrap();
+
+    let out = prune(tmp.path(), &root, "y\n");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!wt.exists());
+}
+
+#[test]
+fn prune_skips_a_branch_that_moved_while_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = finished_worktree(&repo, "busy");
+
+    let mut child = kura(tmp.path(), Some(&root), &["prune"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut listed = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    // Waiting for the listed line ensures `prune` has already recorded the
+    // initial tip before the new commit races with it.
+    while !line.contains("busy") {
+        line.clear();
+        assert_ne!(
+            listed.read_line(&mut line).unwrap(),
+            0,
+            "busy was not listed"
+        );
+    }
+    commit(&wt, "late");
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("busy"), "stderr: {}", stderr(&out));
+    assert!(wt.join("late").exists());
+    assert!(has_branch(&repo, "busy"));
+}
+
+#[test]
+fn prune_takes_no_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(tmp.path(), Some(tmp.path()), &["prune", "x"]);
+    assert_eq!(out.status.code(), Some(2));
 }
