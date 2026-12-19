@@ -1,0 +1,78 @@
+name: CI
+
+# Releases are cut from main, so both pull requests and main pushes must
+# stay green.
+#
+# Without `--locked`, Cargo would silently regenerate `Cargo.lock` instead of
+# failing on lockfile drift.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+# Prevents new jobs from inheriting write scopes on `GITHUB_TOKEN` by accident.
+permissions: {}
+
+# Obsolete runs on an updated branch or PR only consume runner quota.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  format:
+    name: Format check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Format check
+        run: cargo fmt --check
+
+  # TTY handling (/dev/tty, fd duplication, raw mode) differs across Linux
+  # and macOS kernels. Branch protection rules must require both matrix job
+  # names individually.
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      # Aborting on the first OS failure would hide whether a regression
+      # affects the other platform.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: macOS
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test
+        run: cargo test --locked
