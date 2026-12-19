@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 pub struct Target {
     pub host: String,
     /// Nested groups (such as `group/sub/repo`) cannot fit in a fixed
@@ -12,6 +14,15 @@ impl Target {
 
     pub fn https_url(&self) -> String {
         format!("https://{}/{}", self.host, self.path_str())
+    }
+
+    pub fn rel_path(&self) -> String {
+        format!("{}/{}", self.host, self.path_str())
+    }
+
+    pub fn dest(&self, root: &Path) -> PathBuf {
+        root.join(&self.host)
+            .join(self.path.iter().collect::<PathBuf>())
     }
 }
 

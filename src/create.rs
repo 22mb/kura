@@ -7,10 +7,7 @@ use crate::spec::Target;
 /// `create` is meant for brand-new repositories; reusing an existing
 /// directory would silently mask typos.
 pub fn run(root: &Path, target: &Target) -> Result<PathBuf, String> {
-    let mut dest = root.join(&target.host);
-    for part in &target.path {
-        dest.push(part);
-    }
+    let dest = target.dest(root);
 
     if dest.exists() {
         return Err(format!("destination already exists: {}", dest.display()));

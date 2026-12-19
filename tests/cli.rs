@@ -181,7 +181,7 @@ fn list_unknown_flag_is_error() {
 #[test]
 fn subcommand_help_prints_usage() {
     let tmp = tempfile::tempdir().unwrap();
-    for sub in ["list", "get", "create", "root"] {
+    for sub in ["list", "get", "create", "rm", "root"] {
         for flag in ["-h", "--help"] {
             let out = run(tmp.path(), Some(tmp.path()), &[sub, flag]);
             assert_eq!(out.status.code(), Some(0), "{sub} {flag}");
@@ -670,5 +670,258 @@ fn help_and_version_exit_0() {
         let out = run(tmp.path(), Some(tmp.path()), &[arg]);
         assert_eq!(out.status.code(), Some(0), "arg: {arg}");
         assert!(!stdout(&out).is_empty());
+    }
+}
+
+/// Global/system config is cleared so host settings (such as GPG signing)
+/// cannot affect commits, and `main` is pinned for branch-switching tests.
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=kura", "-c", "user.email=kura@example.com"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} in {}", dir.display());
+}
+
+fn commit(repo: &Path, file: &str) {
+    fs::write(repo.join(file), file).unwrap();
+    git(repo, &["add", file]);
+    git(repo, &["commit", "--quiet", "-m", file]);
+}
+
+/// `rm` runs real `git` checks and refuses unpushed commits, so refusal
+/// tests need a clone whose initial commit is already on a remote.
+fn pushed_clone(tmp: &Path, root: &Path, rel: &str) -> PathBuf {
+    let remote = tmp.join("remotes").join(rel.replace('/', "_"));
+    let dest = root.join(rel);
+    fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--bare"]);
+    git(
+        tmp,
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+    commit(&dest, "a");
+    git(&dest, &["push", "--quiet", "origin", "HEAD"]);
+    dest
+}
+
+fn assert_refused(out: &Output, dest: &Path, reason: &str) {
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(out));
+    assert!(stderr(out).contains(reason), "stderr: {}", stderr(out));
+    assert!(dest.is_dir());
+}
+
+#[test]
+fn rm_removes_a_pushed_clone_and_its_emptied_parents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    pushed_clone(tmp.path(), &root, "github.com/a/b");
+    mkrepo(&root, "github.com/c/d");
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(!root.join("github.com/a").exists());
+    assert!(root.join("github.com/c/d").is_dir());
+}
+
+#[test]
+fn rm_keeps_the_root_when_it_empties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    pushed_clone(tmp.path(), &root, "github.com/a/b");
+
+    let out = run(tmp.path(), Some(&root), &["rm", "github.com/a/b"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!root.join("github.com").exists());
+    assert!(root.is_dir());
+}
+
+#[test]
+fn rm_removes_an_empty_created_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    run(tmp.path(), Some(&root), &["create", "a/b"]);
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!root.join("github.com/a/b").exists());
+}
+
+#[test]
+fn rm_ignores_ignored_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    fs::write(dest.join(".gitignore"), "target/\n").unwrap();
+    git(&dest, &["add", ".gitignore"]);
+    git(&dest, &["commit", "--quiet", "-m", "ignore"]);
+    git(&dest, &["push", "--quiet", "origin", "HEAD"]);
+    fs::create_dir(dest.join("target")).unwrap();
+    fs::write(dest.join("target/out"), "").unwrap();
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn rm_refuses_uncommitted_and_untracked_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    fs::write(dest.join("a"), "edited").unwrap();
+    fs::write(dest.join("new"), "").unwrap();
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "2 uncommitted changes");
+}
+
+#[test]
+fn rm_refuses_an_unpushed_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    commit(&dest, "b");
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 unpushed commit");
+}
+
+#[test]
+fn rm_refuses_a_commit_on_another_local_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    git(&dest, &["switch", "--quiet", "-c", "feature"]);
+    commit(&dest, "b");
+    git(&dest, &["switch", "--quiet", "main"]);
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 unpushed commit");
+}
+
+#[test]
+fn rm_refuses_a_commit_only_on_a_detached_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    git(&dest, &["switch", "--quiet", "--detach"]);
+    commit(&dest, "b");
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 unpushed commit");
+}
+
+#[test]
+fn rm_refuses_commits_in_a_repo_without_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    run(tmp.path(), Some(&root), &["create", "a/b"]);
+    let dest = root.join("github.com/a/b");
+    commit(&dest, "a");
+    commit(&dest, "b");
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "2 unpushed commits");
+}
+
+#[test]
+fn rm_refuses_a_stash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    fs::write(dest.join("a"), "edited").unwrap();
+    git(&dest, &["stash", "push", "--quiet"]);
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 stash");
+}
+
+#[test]
+fn rm_refuses_while_another_worktree_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    let wt = tmp.path().join("wt");
+    git(
+        &dest,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 other worktree");
+}
+
+#[test]
+fn rm_lists_every_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let dest = pushed_clone(tmp.path(), &root, "github.com/a/b");
+    commit(&dest, "b");
+    fs::write(dest.join("new"), "").unwrap();
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_refused(&out, &dest, "1 uncommitted change, 1 unpushed commit");
+}
+
+#[test]
+fn rm_missing_or_non_repository_is_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("github.com/c/d")).unwrap();
+    for spec in ["a/b", "c/d"] {
+        let out = run(tmp.path(), Some(&root), &["rm", spec]);
+        assert_eq!(out.status.code(), Some(2), "spec: {spec}");
+        assert!(stderr(&out).contains("no repository"), "spec: {spec}");
+    }
+    assert!(root.join("github.com/c/d").is_dir());
+}
+
+#[test]
+fn rm_refuses_a_symlinked_repo_and_keeps_its_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    // Place a clean target outside `root` so refusal comes only from the symlink check.
+    let real = pushed_clone(tmp.path(), tmp.path(), "real");
+    fs::create_dir_all(root.join("github.com/a")).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("github.com/a/b")).unwrap();
+
+    let out = run(tmp.path(), Some(&root), &["rm", "a/b"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(real.join(".git").is_dir());
+    assert!(root.join("github.com/a/b").is_symlink());
+}
+
+#[test]
+fn rm_takes_exactly_one_spec() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [&["rm"][..], &["rm", "a/b", "c/d"][..]] {
+        let out = run(tmp.path(), Some(tmp.path()), args);
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
     }
 }
