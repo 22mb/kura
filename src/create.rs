@@ -16,7 +16,6 @@ pub fn run(root: &Path, target: &Target) -> Result<PathBuf, String> {
     fs::create_dir_all(&dest)
         .map_err(|e| format!("failed to create directory {}: {e}", dest.display()))?;
 
-    // Stdout must contain only the created path for shell command substitution.
     let status = Command::new("git")
         .arg("init")
         .arg("--quiet")

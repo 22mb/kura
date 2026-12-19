@@ -22,12 +22,6 @@ struct Finished<'a> {
     worktree: Option<String>,
 }
 
-struct Worktree {
-    path: String,
-    branch: Option<String>,
-    removable: bool,
-}
-
 pub fn run(root: &Path) -> Result<Outcome, String> {
     let mut failed = false;
     // A linked worktree has a `.git` file and would report its main
@@ -67,43 +61,35 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
     })
 }
 
-/// A branch with a gone upstream can still hold unpushed commits; checking
-/// against every remote rather than only the default branch preserves work
-/// pushed anywhere.
 fn find_finished(repo: &Repo) -> Result<Vec<Finished<'_>>, String> {
     let dir = &repo.abs_path;
     let refs = git::run(
         dir,
         &[
             "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(upstream:track)%00%(worktreepath)",
+            "--format=%(upstream:track)%00%(refname)%00%(objectname)%00%(worktreepath)",
             "refs/heads",
         ],
     )?;
     let gone: Vec<(&str, &str, &str)> = refs
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split('\0');
-            match (fields.next(), fields.next(), fields.next(), fields.next()) {
-                (Some(refname), Some(tip), Some("[gone]"), Some(worktree)) => {
-                    Some((refname, tip, worktree))
-                }
-                _ => None,
-            }
+            let mut fields = line.strip_prefix("[gone]\0")?.split('\0');
+            Some((fields.next()?, fields.next()?, fields.next()?))
         })
         .collect();
     // Listing worktrees costs an extra git process per repository and is only
     // needed to check main, locked, or prunable state when a gone branch is
     // checked out.
     let worktrees = if gone.iter().any(|(_, _, worktree)| !worktree.is_empty()) {
-        worktrees(dir)?
+        git::worktrees(dir)?
     } else {
         Vec::new()
     };
 
     let mut found = Vec::new();
     for (refname, tip, _) in gone {
-        if commits_on_no_remote(dir, tip)? > 0 {
+        if git::commits_on_no_remote(dir, &[tip])? > 0 {
             continue;
         }
 
@@ -123,7 +109,9 @@ fn find_finished(repo: &Repo) -> Result<Vec<Finished<'_>>, String> {
             Some(0) => {}
             Some(i) => {
                 let w = &worktrees[i];
-                if w.removable && is_clean(Path::new(&w.path))? {
+                // Locked worktrees are pinned by the user, and prunable ones no
+                // longer have a directory on disk.
+                if !w.locked && !w.prunable && git::uncommitted_changes(Path::new(&w.path))? == 0 {
                     finished.worktree = Some(w.path.clone());
                     found.push(finished);
                 }
@@ -149,44 +137,6 @@ fn parallel_map<'a, T: Sync, R: Send>(items: &'a [T], f: impl Fn(&'a T) -> R + S
             .flat_map(|h| h.join().unwrap_or_else(|e| panic::resume_unwind(e)))
             .collect()
     })
-}
-
-fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
-    let out = git::run(repo, &["worktree", "list", "--porcelain"])?;
-    Ok(out
-        .split("\n\n")
-        .filter_map(|block| {
-            let mut lines = block.lines();
-            let path = lines.next()?.strip_prefix("worktree ")?.to_string();
-            let mut branch = None;
-            let mut removable = true;
-            for line in lines {
-                if let Some(b) = line.strip_prefix("branch ") {
-                    branch = Some(b.to_string());
-                // Locked worktrees are pinned by the user, and prunable ones no
-                // longer have a directory on disk.
-                } else if line.starts_with("locked") || line.starts_with("prunable") {
-                    removable = false;
-                }
-            }
-            Some(Worktree {
-                path,
-                branch,
-                removable,
-            })
-        })
-        .collect())
-}
-
-fn commits_on_no_remote(repo: &Path, tip: &str) -> Result<usize, String> {
-    git::run(repo, &["rev-list", "--count", tip, "--not", "--remotes"])?
-        .trim()
-        .parse()
-        .map_err(|e| format!("unexpected git rev-list output: {e}"))
-}
-
-fn is_clean(worktree: &Path) -> Result<bool, String> {
-    Ok(git::run(worktree, &["status", "--porcelain"])?.is_empty())
 }
 
 fn print_list(finished: &[Finished]) {

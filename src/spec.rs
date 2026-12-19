@@ -33,16 +33,16 @@ pub fn parse(spec: &str) -> Result<Target, String> {
     }
 
     if let Some(rest) = strip_url_scheme(spec) {
-        return from_parts(&split(strip_user(rest)), spec, true);
+        return from_parts(split(strip_user(rest)), spec, true);
     }
 
     if let Some((host, path)) = split_scp_form(spec) {
         let mut parts = vec![host.to_string()];
         parts.extend(split(path));
-        return from_parts(&parts, spec, true);
+        return from_parts(parts, spec, true);
     }
 
-    from_parts(&split(spec), spec, false)
+    from_parts(split(spec), spec, false)
 }
 
 fn strip_url_scheme(spec: &str) -> Option<&str> {
@@ -74,8 +74,11 @@ fn split(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn from_parts(parts: &[String], spec: &str, host_is_explicit: bool) -> Result<Target, String> {
-    let mut parts = parts.to_vec();
+fn from_parts(
+    mut parts: Vec<String>,
+    spec: &str,
+    host_is_explicit: bool,
+) -> Result<Target, String> {
     if let Some(last) = parts.last_mut()
         && let Some(stripped) = last.strip_suffix(".git")
     {
