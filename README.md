@@ -35,6 +35,7 @@ gh auth setup-git
 | `kura get <spec>` | Clone the repository into the root tree and print its local path. If it is already cloned, print the existing path without running `git clone`. |
 | `kura create <spec>` | Create the target directory, run `git init`, and print the path. Fails if the destination already exists. |
 | `kura rm <spec>` | Remove a repository if it has no unsaved work. |
+| `kura prune` | Remove local branches whose upstream is gone, along with their worktrees, after confirmation. |
 | `kura root` | Print the resolved root directory. |
 | `kura -h \| --help` | Show usage information. |
 | `kura -V \| --version` | Show the installed version. |
@@ -55,6 +56,18 @@ gh auth setup-git
 - **Commits that no remote has** — all local branches and a detached `HEAD` are checked against remote-tracking refs as of the last fetch, without network access, so a repository without a remote is refused once it has any commit.
 - **A stash**
 - **Another worktree**
+
+### Pruning branches with `kura prune`
+
+`kura prune` scans every repository under the root for local branches whose upstream is gone (for example, after a merged pull request's branch is deleted on the remote and `git fetch --prune` runs) and any worktrees that have them checked out. It makes no network requests, so remote state is as of the last fetch.
+
+A branch is selected only if all of its commits exist on at least one remote, and if it is checked out in a worktree, both the branch and the worktree are selected only when that worktree:
+
+- Is not the repository's main worktree
+- Is not locked
+- Has no uncommitted changes or untracked files (ignored files do not count and are deleted with the worktree)
+
+If nothing qualifies, `kura prune` prints nothing and exits with `0`. Otherwise, it lists the matching worktrees and branches grouped by repository and asks for confirmation, removing nothing unless the answer is `y` or `yes`. Each selected worktree is removed together with its branch, and an item is skipped with an error if its branch moved after being listed.
 
 ## Shell integration
 
@@ -123,7 +136,7 @@ git config --global kura.root ~/ghq
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Cancelled in the selector, no match selected, or no repositories found under the root |
+| `1` | Cancelled in the selector, no match selected, no repositories found under the root, or `kura prune` confirmation declined |
 | `2` | Error (invalid arguments, git failure, unresolved home directory, etc.) |
 
 ## Development
