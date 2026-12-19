@@ -1,0 +1,13 @@
+# Dependabot updates would otherwise appear under Changes too, crowding out
+# non-dependency PRs.
+changelog:
+  categories:
+    - title: Changes
+      labels:
+        - "*"
+      exclude:
+        labels:
+          - dependencies
+    - title: Dependencies
+      labels:
+        - dependencies
