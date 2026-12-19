@@ -34,6 +34,7 @@ gh auth setup-git
 | `kura list [-p\|--full-path]` | List repositories under the root, sorted alphabetically, one per line. Prints relative paths (`host/owner/repo`) by default, or absolute paths with `-p` / `--full-path`. |
 | `kura get <spec>` | Clone the repository into the root tree and print its local path. If it is already cloned, print the existing path without running `git clone`. |
 | `kura create <spec>` | Create the target directory, run `git init`, and print the path. Fails if the destination already exists. |
+| `kura rm <spec>` | Remove a repository if it has no unsaved work. |
 | `kura root` | Print the resolved root directory. |
 | `kura -h \| --help` | Show usage information. |
 | `kura -V \| --version` | Show the installed version. |
@@ -45,6 +46,15 @@ gh auth setup-git
 - `owner/repo` — assumes `github.com` as the host
 - `host/owner/repo` — explicit host (must contain `.`); nested groups such as `gitlab.com/group/sub/repo` keep their full depth
 - URL or SCP syntax — `https://...`, `http://...`, `ssh://...`, `git://...`, or `git@host:owner/repo`
+
+### When `kura rm` refuses removal
+
+`kura rm <spec>` removes a repository without a confirmation prompt and offers no option to force removal. On success, it prints nothing and removes any owner and host directories that become empty (never the root). If the repository is missing or unsafe to remove, `kura` exits with code `2`; on refusal, it lists every reason:
+
+- **Uncommitted changes or untracked files** — files ignored by `.gitignore` do not count and are deleted with the repository.
+- **Commits that no remote has** — all local branches and a detached `HEAD` are checked against remote-tracking refs as of the last fetch, without network access, so a repository without a remote is refused once it has any commit.
+- **A stash**
+- **Another worktree**
 
 ## Shell integration
 

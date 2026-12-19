@@ -1,5 +1,6 @@
 mod create;
 mod get;
+mod rm;
 mod root;
 mod scan;
 mod selector;
@@ -23,6 +24,7 @@ Usage:
   kura list [-p|--full-path]  output discovered repositories, one per line
   kura get <spec>             clone a repository and output its destination
   kura create <spec>          initialize a new repository and output its path
+  kura rm <spec>              remove a repository if it has no unsaved work
   kura root                   output the resolved root directory
 
 Options:
@@ -57,13 +59,14 @@ fn run(args: &[String]) -> Result<u8, String> {
         }
         // Subcommand parsers would otherwise read `--help` as a spec or reject
         // it as an unknown option.
-        Some("list" | "get" | "create" | "root") if wants_help(&args[1..]) => {
+        Some("list" | "get" | "create" | "rm" | "root") if wants_help(&args[1..]) => {
             print!("{USAGE}");
             Ok(EXIT_OK)
         }
         Some("list") => list(&args[1..]),
         Some("get") => get(&args[1..]),
         Some("create") => create(&args[1..]),
+        Some("rm") => rm(&args[1..]),
         Some("root") => {
             println!("{}", root::resolve()?.display());
             Ok(EXIT_OK)
@@ -156,5 +159,17 @@ fn create(args: &[String]) -> Result<u8, String> {
     let root = root::resolve()?;
     let dest = create::run(&root, &target)?;
     println!("{}", dest.display());
+    Ok(EXIT_OK)
+}
+
+fn rm(args: &[String]) -> Result<u8, String> {
+    let spec = args.first().ok_or("missing repository spec for rm")?;
+    if args.len() > 1 {
+        return Err("expected a single repository spec for rm".to_string());
+    }
+
+    let target = spec::parse(spec)?;
+    let root = root::resolve()?;
+    rm::run(&root, &target)?;
     Ok(EXIT_OK)
 }

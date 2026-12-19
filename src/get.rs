@@ -6,10 +6,7 @@ use crate::scan::is_repository;
 use crate::spec::Target;
 
 pub fn run(root: &Path, target: &Target) -> Result<PathBuf, String> {
-    let mut dest = root.join(&target.host);
-    for part in &target.path {
-        dest.push(part);
-    }
+    let dest = target.dest(root);
 
     // `git clone` fails on an existing directory, and `get` must be idempotent.
     if is_repository(&dest) {
