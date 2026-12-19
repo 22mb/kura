@@ -580,8 +580,8 @@ fn create_with_dotdot_component_is_error_and_writes_nothing() {
     let root = tmp.path().join("root");
     fs::create_dir_all(&root).unwrap();
 
-    // Leading `..` in a multi-segment spec previously passed as a host and
-    // escaped the root.
+    // If a leading `..` in a multi-segment spec were accepted as a host,
+    // `create` would escape the root.
     let out = run(tmp.path(), Some(&root), &["create", "../escaped/x/y"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
