@@ -26,32 +26,27 @@ pub fn run(root: &Path, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetching would fail offline, so remote-tracking refs are trusted as of
-/// the last fetch.
 fn unsaved_work(repo: &Path) -> Result<Vec<String>, String> {
     let mut unsaved = Vec::new();
 
-    let changes = count_lines(&git::run(repo, &["status", "--porcelain"])?);
+    let changes = git::uncommitted_changes(repo)?;
     if changes > 0 {
         unsaved.push(count(changes, "uncommitted change", "uncommitted changes"));
     }
 
-    let commits = commits_on_no_remote(repo)?;
+    let commits = git::commits_on_no_remote(repo, &branches_and_head(repo))?;
     if commits > 0 {
         unsaved.push(count(commits, "unpushed commit", "unpushed commits"));
     }
 
-    let stashes = count_lines(&git::run(repo, &["stash", "list"])?);
+    let stashes = git::run(repo, &["stash", "list"])?.lines().count();
     if stashes > 0 {
         unsaved.push(count(stashes, "stash", "stashes"));
     }
 
-    let worktrees = git::run(repo, &["worktree", "list", "--porcelain"])?
-        .lines()
-        .filter(|l| l.starts_with("worktree "))
-        .count();
-    if worktrees > 1 {
-        unsaved.push(count(worktrees - 1, "other worktree", "other worktrees"));
+    let others = git::worktrees(repo)?.len().saturating_sub(1);
+    if others > 0 {
+        unsaved.push(count(others, "other worktree", "other worktrees"));
     }
 
     Ok(unsaved)
@@ -59,17 +54,12 @@ fn unsaved_work(repo: &Path) -> Result<Vec<String>, String> {
 
 /// A detached `HEAD` can hold commits unreachable from any branch, whereas
 /// naming `HEAD` in a repository with no commits causes `git rev-list` to fail.
-fn commits_on_no_remote(repo: &Path) -> Result<usize, String> {
-    let has_head = git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
-    let mut args = vec!["rev-list", "--count", "--branches"];
-    if has_head {
-        args.push("HEAD");
+fn branches_and_head(repo: &Path) -> Vec<&'static str> {
+    if git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        vec!["--branches", "HEAD"]
+    } else {
+        vec!["--branches"]
     }
-    args.extend(["--not", "--remotes"]);
-    git::run(repo, &args)?
-        .trim()
-        .parse()
-        .map_err(|e| format!("unexpected git rev-list output: {e}"))
 }
 
 fn remove_empty_parents(root: &Path, removed: &Path) {
@@ -78,10 +68,6 @@ fn remove_empty_parents(root: &Path, removed: &Path) {
             break;
         }
     }
-}
-
-fn count_lines(s: &str) -> usize {
-    s.lines().filter(|l| !l.is_empty()).count()
 }
 
 fn count(n: usize, one: &str, many: &str) -> String {

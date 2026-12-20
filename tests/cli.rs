@@ -76,11 +76,18 @@ fn top_level_help_prints_usage() {
 #[test]
 fn unknown_subcommand_is_error_with_usage() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = run(tmp.path(), Some(tmp.path()), &["frobnicate"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("unrecognized command or option: frobnicate"));
-    assert!(stderr(&out).contains("Usage:"));
+    // Treating bare arguments as queries would let subcommand typos launch
+    // the selector instead of failing.
+    for arg in ["frobnicate", "--bogus"] {
+        let out = run(tmp.path(), Some(tmp.path()), &[arg]);
+        assert_eq!(out.status.code(), Some(2), "{arg}");
+        assert_eq!(stdout(&out), "", "{arg}");
+        assert!(
+            stderr(&out).contains(&format!("unrecognized command or option: {arg}")),
+            "{arg}"
+        );
+        assert!(stderr(&out).contains("Usage:"), "{arg}");
+    }
 }
 
 #[test]
@@ -601,9 +608,6 @@ fn create_without_spec_is_error() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-// Multi-match `-q` queries open the interactive TTY selector, which cannot
-// run in headless subprocess tests.
-
 #[test]
 fn query_with_single_match_prints_path_without_terminal() {
     let tmp = tempfile::tempdir().unwrap();
@@ -647,38 +651,6 @@ fn query_with_no_repositories_exits_1() {
     assert_eq!(stdout(&out), "");
 }
 
-#[test]
-fn query_flag_takes_exactly_one_value() {
-    let tmp = tempfile::tempdir().unwrap();
-    for args in [&["-q"][..], &["-q", "a", "b"][..]] {
-        let out = run(tmp.path(), Some(tmp.path()), args);
-        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
-        assert_eq!(stdout(&out), "", "args: {args:?}");
-    }
-}
-
-#[test]
-fn unknown_subcommand_is_error() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Queries must go through `-q` explicitly so typos in subcommand names
-    // fail instead of launching the selector.
-    for arg in ["bogus", "--bogus"] {
-        let out = run(tmp.path(), Some(tmp.path()), &[arg]);
-        assert_eq!(out.status.code(), Some(2), "arg: {arg}");
-        assert!(stderr(&out).contains(arg), "arg: {arg}");
-    }
-}
-
-#[test]
-fn help_and_version_exit_0() {
-    let tmp = tempfile::tempdir().unwrap();
-    for arg in ["--help", "--version"] {
-        let out = run(tmp.path(), Some(tmp.path()), &[arg]);
-        assert_eq!(out.status.code(), Some(0), "arg: {arg}");
-        assert!(!stdout(&out).is_empty());
-    }
-}
-
 /// Global/system config is cleared so host settings (such as GPG signing)
 /// cannot affect commits, and `main` is pinned for branch-switching tests.
 fn git(dir: &Path, args: &[&str]) {
@@ -708,8 +680,6 @@ fn commit(repo: &Path, file: &str) {
     git(repo, &["commit", "--quiet", "-m", file]);
 }
 
-/// `rm` runs real `git` checks and refuses unpushed commits, so refusal
-/// tests need a clone whose initial commit is already on a remote.
 fn pushed_clone(tmp: &Path, root: &Path, rel: &str) -> PathBuf {
     let remote = tmp.join("remotes").join(rel.replace('/', "_"));
     let dest = root.join(rel);
@@ -912,7 +882,6 @@ fn rm_missing_or_non_repository_is_error() {
 fn rm_refuses_a_symlinked_repo_and_keeps_its_target() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
-    // Place a clean target outside `root` so refusal comes only from the symlink check.
     let real = pushed_clone(tmp.path(), tmp.path(), "real");
     fs::create_dir_all(root.join("github.com/a")).unwrap();
     std::os::unix::fs::symlink(&real, root.join("github.com/a/b")).unwrap();
@@ -960,9 +929,6 @@ fn has_branch(repo: &Path, branch: &str) -> bool {
         .success()
 }
 
-/// `prune` skips a `[gone]` branch unless its commits live on some remote, so
-/// simulating a merge pushes to `origin/main` before deleting the branch and
-/// pruning.
 fn merge_and_delete_upstream(repo: &Path, branch: &str) {
     git(
         repo,

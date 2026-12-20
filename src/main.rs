@@ -11,6 +11,7 @@ mod tty;
 
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const EXIT_OK: u8 = 0;
@@ -102,11 +103,11 @@ fn select(query: &str) -> Result<u8, String> {
     }
 
     match selector::run(&repos, query)? {
-        selector::Outcome::Selected(path) => {
-            println!("{path}");
+        Some(repo) => {
+            println!("{}", repo.abs_path.display());
             Ok(EXIT_OK)
         }
-        selector::Outcome::Aborted => Ok(EXIT_NO_RESULT),
+        None => Ok(EXIT_NO_RESULT),
     }
 }
 
@@ -141,41 +142,31 @@ fn list(args: &[String]) -> Result<u8, String> {
 }
 
 fn get(args: &[String]) -> Result<u8, String> {
-    let spec = args.first().ok_or("missing repository spec for get")?;
-    if args.len() > 1 {
-        return Err("expected a single repository spec for get".to_string());
-    }
-
-    let target = spec::parse(spec)?;
-    let root = root::resolve()?;
-    let dest = get::run(&root, &target)?;
-    println!("{}", dest.display());
+    let (root, target) = root_and_target(args, "get")?;
+    println!("{}", get::run(&root, &target)?.display());
     Ok(EXIT_OK)
 }
 
 fn create(args: &[String]) -> Result<u8, String> {
-    let spec = args.first().ok_or("missing repository spec for create")?;
-    if args.len() > 1 {
-        return Err("expected a single repository spec for create".to_string());
-    }
-
-    let target = spec::parse(spec)?;
-    let root = root::resolve()?;
-    let dest = create::run(&root, &target)?;
-    println!("{}", dest.display());
+    let (root, target) = root_and_target(args, "create")?;
+    println!("{}", create::run(&root, &target)?.display());
     Ok(EXIT_OK)
 }
 
 fn rm(args: &[String]) -> Result<u8, String> {
-    let spec = args.first().ok_or("missing repository spec for rm")?;
-    if args.len() > 1 {
-        return Err("expected a single repository spec for rm".to_string());
-    }
-
-    let target = spec::parse(spec)?;
-    let root = root::resolve()?;
+    let (root, target) = root_and_target(args, "rm")?;
     rm::run(&root, &target)?;
     Ok(EXIT_OK)
+}
+
+fn root_and_target(args: &[String], command: &str) -> Result<(PathBuf, spec::Target), String> {
+    let spec = match args {
+        [] => return Err(format!("missing repository spec for {command}")),
+        [spec] => spec,
+        _ => return Err(format!("expected a single repository spec for {command}")),
+    };
+    let target = spec::parse(spec)?;
+    Ok((root::resolve()?, target))
 }
 
 fn prune(args: &[String]) -> Result<u8, String> {

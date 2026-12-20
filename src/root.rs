@@ -1,5 +1,5 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// A fresh root may not exist on disk yet; `get` and `create` create
@@ -16,9 +16,7 @@ pub fn resolve() -> Result<PathBuf, String> {
         return normalize(&s);
     }
 
-    let home = home_dir()
-        .ok_or_else(|| "HOME is unset or empty; cannot resolve home directory".to_string())?;
-    Ok(home.join("kura"))
+    Ok(home_dir()?.join("kura"))
 }
 
 fn git_config_kura_root() -> Option<String> {
@@ -46,14 +44,10 @@ fn normalize(s: &str) -> Result<PathBuf, String> {
 }
 
 fn expand_tilde(s: &str) -> Result<PathBuf, String> {
-    let home = || {
-        home_dir()
-            .ok_or_else(|| "HOME is unset or empty; cannot resolve home directory".to_string())
-    };
     if s == "~" {
-        home()
+        home_dir()
     } else if let Some(rest) = s.strip_prefix("~/") {
-        Ok(home()?.join(rest))
+        Ok(home_dir()?.join(rest))
     } else {
         Ok(PathBuf::from(s))
     }
@@ -61,7 +55,6 @@ fn expand_tilde(s: &str) -> Result<PathBuf, String> {
 
 /// `fs::canonicalize` fails when the root directory does not exist yet.
 fn fold_dots(p: &Path) -> PathBuf {
-    use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -75,10 +68,11 @@ fn fold_dots(p: &Path) -> PathBuf {
     out
 }
 
-pub fn home_dir() -> Option<PathBuf> {
+fn home_dir() -> Result<PathBuf, String> {
     env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .ok_or_else(|| "HOME is unset or empty; cannot resolve home directory".to_string())
 }
 
 #[cfg(test)]

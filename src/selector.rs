@@ -17,11 +17,6 @@ use unicode_width::UnicodeWidthChar;
 use crate::scan::Repo;
 use crate::tty;
 
-pub enum Outcome {
-    Selected(String),
-    Aborted,
-}
-
 const VIEWPORT_HEIGHT_PERCENT: u16 = 40;
 const MIN_VIEWPORT_ROWS: u16 = 3;
 const FALLBACK_TERMINAL_ROWS: u16 = 24;
@@ -48,17 +43,12 @@ impl Drop for RawModeGuard {
     }
 }
 
-pub fn run(repos: &[Repo], query: &str) -> Result<Outcome, String> {
+pub fn run<'a>(repos: &'a [Repo], query: &str) -> Result<Option<&'a Repo>, String> {
     let mut state = State::new(repos, query);
     // Scripts invoke `-q` outside an interactive terminal, so an unambiguous
     // match must succeed without opening `/dev/tty`.
-    if !query.is_empty()
-        && state.hits.len() == 1
-        && let Some(repo) = state.selected_repo()
-    {
-        return Ok(Outcome::Selected(
-            repo.abs_path.to_string_lossy().into_owned(),
-        ));
+    if !query.is_empty() && state.hits.len() == 1 {
+        return Ok(state.selected_repo());
     }
 
     // Terminal cursor probes write escape sequences to this descriptor in
@@ -74,14 +64,12 @@ pub fn run(repos: &[Repo], query: &str) -> Result<Outcome, String> {
         Ok((_, rows)) if rows > 0 => rows,
         _ => FALLBACK_TERMINAL_ROWS,
     };
-    // Multiplying `rows * VIEWPORT_HEIGHT_PERCENT` in `u16` would overflow on
-    // tall terminals.
-    let height = ((rows as u32 * VIEWPORT_HEIGHT_PERCENT as u32 / 100) as u16)
+    let height = ((u32::from(rows) * u32::from(VIEWPORT_HEIGHT_PERCENT) / 100) as u16)
         .clamp(MIN_VIEWPORT_ROWS, rows.max(MIN_VIEWPORT_ROWS));
 
-    let stdout_guard = tty::StdoutGuard::redirect_to(&tty)?;
+    let _stdout_guard = tty::StdoutGuard::redirect_to(&tty)?;
 
-    let raw_mode = RawModeGuard::enable()?;
+    let _raw_mode = RawModeGuard::enable()?;
     let backend = CrosstermBackend::new(io::stderr());
     let terminal = Terminal::with_options(
         backend,
@@ -90,7 +78,7 @@ pub fn run(repos: &[Repo], query: &str) -> Result<Outcome, String> {
         },
     );
 
-    let result = match terminal {
+    match terminal {
         Ok(mut terminal) => {
             let outcome = event_loop(&mut terminal, &mut state);
             let _ = terminal.clear();
@@ -102,17 +90,13 @@ pub fn run(repos: &[Repo], query: &str) -> Result<Outcome, String> {
             outcome
         }
         Err(e) => Err(format!("failed to initialize terminal UI: {e}")),
-    };
-
-    drop(raw_mode);
-    drop(stdout_guard);
-    result
+    }
 }
 
-fn event_loop(
+fn event_loop<'a>(
     terminal: &mut Terminal<CrosstermBackend<Stderr>>,
-    state: &mut State,
-) -> Result<Outcome, String> {
+    state: &mut State<'a>,
+) -> Result<Option<&'a Repo>, String> {
     loop {
         terminal
             .draw(|frame| state.render(frame))
@@ -125,13 +109,8 @@ fn event_loop(
         }
         match state.handle(key) {
             Action::Continue => {}
-            Action::Abort => return Ok(Outcome::Aborted),
-            Action::Accept => {
-                return Ok(match state.selected_repo() {
-                    Some(repo) => Outcome::Selected(repo.abs_path.to_string_lossy().into_owned()),
-                    None => Outcome::Aborted,
-                });
-            }
+            Action::Abort => return Ok(None),
+            Action::Accept => return Ok(state.selected_repo()),
         }
     }
 }
@@ -234,10 +213,9 @@ impl<'a> State<'a> {
         self.offset = 0;
     }
 
-    fn selected_repo(&self) -> Option<&Repo> {
-        self.hits
-            .get(self.cursor)
-            .map(|hit| &self.repos[hit.repo_index])
+    fn selected_repo(&self) -> Option<&'a Repo> {
+        let repos = self.repos;
+        self.hits.get(self.cursor).map(|hit| &repos[hit.repo_index])
     }
 
     fn handle(&mut self, key: KeyEvent) -> Action {
@@ -311,8 +289,6 @@ impl<'a> State<'a> {
         // Scanning directly from a trailing separator would stop there and delete
         // nothing, unlike readline.
         let stripped = before.trim_end_matches(is_sep);
-        // Multi-byte separators such as U+3000 are wider than 1 byte, so `+ 1`
-        // would slice mid-codepoint and panic.
         let start = stripped
             .char_indices()
             .rev()
@@ -323,15 +299,9 @@ impl<'a> State<'a> {
         self.refilter();
     }
 
-    fn move_cursor(&mut self, delta: i32) {
-        if self.hits.is_empty() {
-            return;
-        }
-        let last = self.hits.len() - 1;
-        self.cursor = match delta {
-            d if d < 0 => self.cursor.saturating_sub(1),
-            _ => (self.cursor + 1).min(last),
-        };
+    fn move_cursor(&mut self, delta: isize) {
+        let last = self.hits.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(delta).min(last);
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -444,7 +414,7 @@ impl<'a> State<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn repos(names: &[&str]) -> Vec<Repo> {
         names
@@ -504,8 +474,6 @@ mod tests {
 
     #[test]
     fn ctrl_w_with_fullwidth_space_does_not_panic() {
-        // U+3000 is a 3-byte separator, so advancing past it by 1 byte would
-        // panic on a non-char boundary.
         let repos = repos(&["github.com/a/b"]);
         let mut state = State::new(&repos, "");
         type_str(&mut state, "ab\u{3000}cd");
@@ -581,10 +549,8 @@ mod tests {
     #[test]
     fn run_answers_a_unique_query_without_a_terminal() {
         let repos = repos(&["github.com/a/apple", "github.com/a/kura"]);
-        match run(&repos, "kura") {
-            Ok(Outcome::Selected(path)) => assert_eq!(path, "/root/github.com/a/kura"),
-            _ => panic!("expected the single match to be selected"),
-        }
+        let selected = run(&repos, "kura").unwrap().unwrap();
+        assert_eq!(selected.abs_path, Path::new("/root/github.com/a/kura"));
     }
 
     #[test]
